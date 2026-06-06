@@ -1,0 +1,258 @@
+// ==UserScript==
+// @name         WW Trade Helper
+// @namespace    http://tampermonkey.net/
+// @version      2025-10-05
+// @description  Dropdown pour les Merveilles du Monde (WW)
+// @author       kriii1312
+// @match        https://*.grepolis.com/game/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    const $ = window.jQuery;
+
+    // Tente de lire les stocks disponibles depuis le modèle de ville (simple et robuste)
+    function lireRessourcesDisponiblesDeLaVille(ville) {
+        if (!ville) return null;
+        try {
+            // 1) API Grepolis la plus courante
+            if (typeof ville.getAvailableResources === 'function') {
+                const r = ville.getAvailableResources();
+                if (r && r.wood !== undefined && r.stone !== undefined && r.iron !== undefined) {
+                    return { bois: Number(r.wood)||0, pierre: Number(r.stone)||0, argent: Number(r.iron)||0 };
+                }
+            }
+            // 2) méthode alternative
+            if (typeof ville.getResources === 'function') {
+                const r = ville.getResources();
+                if (r && r.wood !== undefined && r.stone !== undefined && r.iron !== undefined) {
+                    return { bois: Number(r.wood)||0, pierre: Number(r.stone)||0, argent: Number(r.iron)||0 };
+                }
+            }
+            // 3) fallback raw / attributes (souvent disponible)
+            if (ville.raw && ville.raw.resources) {
+                const r = ville.raw.resources;
+                if (r) {
+                    // les clés peuvent varier — normalisation
+                    return {
+                        bois:   Number(r.wood   || r.wood_amount   || r[0]) || 0,
+                        pierre: Number(r.stone  || r.stone_amount  || r[1]) || 0,
+                        argent: Number(r.iron   || r.silver        || r.iron_amount || r[2]) || 0
+                    };
+                }
+            }
+            // 4) parfois directement disponibles comme propriétés
+            if (ville.wood !== undefined || ville.stone !== undefined || ville.iron !== undefined) {
+                return { bois: Number(ville.wood)||0, pierre: Number(ville.stone)||0, argent: Number(ville.iron)||0 };
+            }
+        } catch (e) {
+            console.debug("WW Helper: erreur dans lireRessourcesDisponiblesDeLaVille :", e);
+        }
+        return null;
+    }
+
+    // Calcule la répartition (base + reste) et retourne l'objet d'envoi final
+    function calculerRepartition(mode, capacite, dispo) {
+        // Base (entière)
+        let b = 0, p = 0, a = 0;
+        switch (mode) {
+            case 0: b = p = a = Math.floor(capacite / 3); break;       // équilibré
+            case 1: b = Math.floor(capacite); break;                     // bois uniquement
+            case 2: p = Math.floor(capacite); break;                     // pierre uniquement
+            case 3: a = Math.floor(capacite); break;                     // argent uniquement
+            case 4: p = Math.floor(capacite / 2); a = capacite - p; break; // sans bois
+            case 5: b = Math.floor(capacite / 2); a = capacite - b; break; // sans pierre
+            case 6: b = Math.floor(capacite / 2); p = capacite - b; break; // sans argent
+            default: b = p = a = Math.floor(capacite / 3); break;
+        }
+
+        // Si les stocks disponibles sont connus, on plafonne les valeurs de base immédiatement
+        if (dispo) {
+            b = Math.min(b, Math.floor(dispo.bois   || 0));
+            p = Math.min(p, Math.floor(dispo.pierre || 0));
+            a = Math.min(a, Math.floor(dispo.argent || 0));
+        }
+
+        // Capacité restante
+        let utilise = b + p + a;
+        let reste = capacite - utilise;
+        if (reste <= 0) return { wood: b, stone: p, iron: a };
+
+        // Déterminer les ressources autorisées pour le reste
+        let autorisees = [];
+        if (mode <= 3) {
+            // les trois en principe, mais seulement celles avec encore du stock (si dispo connu)
+            if (!dispo || (Math.floor(dispo.bois  ||0) > b)) autorisees.push('b');
+            if (!dispo || (Math.floor(dispo.pierre||0) > p)) autorisees.push('p');
+            if (!dispo || (Math.floor(dispo.argent||0) > a)) autorisees.push('a');
+        } else {
+            // seulement les deux actives (base > 0), et seulement si du stock reste
+            if (b > 0 && (!dispo || Math.floor(dispo.bois  ||0) > b)) autorisees.push('b');
+            if (p > 0 && (!dispo || Math.floor(dispo.pierre||0) > p)) autorisees.push('p');
+            if (a > 0 && (!dispo || Math.floor(dispo.argent||0) > a)) autorisees.push('a');
+        }
+
+        // Rien d'autorisé → on arrête
+        if (autorisees.length === 0) return { wood: b, stone: p, iron: a };
+
+        // Capacité supplémentaire par ressource (combien peut encore être ajouté)
+        const caps = {
+            b: dispo ? Math.max(0, Math.floor(dispo.bois  ||0) - b) : Infinity,
+            p: dispo ? Math.max(0, Math.floor(dispo.pierre||0) - p) : Infinity,
+            a: dispo ? Math.max(0, Math.floor(dispo.argent||0) - a) : Infinity
+        };
+
+        // Répartition par blocs égaux
+        let parRessource = Math.floor(reste / autorisees.length);
+        if (parRessource > 0) {
+            for (const r of autorisees) {
+                const ajout = Math.min(parRessource, caps[r]);
+                if (r === 'b') { b += ajout; caps.b -= ajout; }
+                if (r === 'p') { p += ajout; caps.p -= ajout; }
+                if (r === 'a') { a += ajout; caps.a -= ajout; }
+                reste -= ajout;
+            }
+        }
+
+        // Distribution du reste unité par unité (uniquement sur les ressources avec encore de la capacité)
+        let idx = 0;
+        const maxBoucles = autorisees.length * 2000;
+        let boucles = 0;
+        while (reste > 0 && boucles < maxBoucles) {
+            const r = autorisees[idx % autorisees.length];
+            if (r === 'b' && caps.b > 0) { b++; caps.b--; reste--; }
+            else if (r === 'p' && caps.p > 0) { p++; caps.p--; reste--; }
+            else if (r === 'a' && caps.a > 0) { a++; caps.a--; reste--; }
+            idx++; boucles++;
+            if ((caps.b <= 0) && (caps.p <= 0) && (caps.a <= 0)) break;
+        }
+
+        return { wood: b, stone: p, iron: a };
+    }
+
+    // Applique les valeurs dans les spinners (une seule fois, avec retry si l'UI n'est pas encore prête)
+    function appliquerAuxSpinners(envoi, tentative = 0) {
+        try {
+            if (typeof WorldWonders !== 'undefined'
+                && WorldWonders.spinners
+                && WorldWonders.spinners.wood
+                && typeof WorldWonders.spinners.wood.setValue === 'function') {
+
+                WorldWonders.spinners.wood.setValue(envoi.wood);
+                WorldWonders.spinners.stone.setValue(envoi.stone);
+                WorldWonders.spinners.iron.setValue(envoi.iron);
+
+                console.log("WW Trade Helper - valeurs appliquées :", envoi);
+            } else {
+                if (tentative < 6) {
+                    setTimeout(() => appliquerAuxSpinners(envoi, tentative + 1), 120);
+                } else {
+                    console.warn("WW Trade Helper : spinners introuvables.");
+                }
+            }
+        } catch (e) {
+            console.error("WW Trade Helper - erreur dans appliquerAuxSpinners :", e);
+        }
+    }
+
+    // === Mise à jour de la répartition pour la Merveille du Monde — minimaliste et directe ===
+    function mettreAJourRepartitionMerveille() {
+        try {
+            const sel = document.getElementById("wonder_distribution");
+            if (!sel) return;
+            const mode = parseInt(sel.value, 10);
+
+            const ville = MM.checkAndPublishRawModel("Town", { id: Game.townId });
+            if (!ville) {
+                console.warn("WW Trade Helper : modèle de ville indisponible.");
+                return;
+            }
+
+            const capacite = (typeof ville.getAvailableTradeCapacity === 'function') ? ville.getAvailableTradeCapacity() : null;
+            if (!capacite || capacite <= 0) {
+                console.warn("WW Trade Helper : capacité commerciale nulle :", capacite);
+                return;
+            }
+
+            // Lecture des stocks disponibles (tentative simple)
+            const dispo = lireRessourcesDisponiblesDeLaVille(ville);
+            if (!dispo) {
+                console.warn("WW Trade Helper : impossible de lire les stocks — valeurs de base sans plafonnement.");
+            }
+
+            // Calcul (base + reste)
+            const envoi = calculerRepartition(mode, capacite, dispo);
+
+            // Application (une seule fois)
+            appliquerAuxSpinners(envoi);
+
+        } catch (e) {
+            console.error("WW Trade Helper - erreur dans mettreAJourRepartitionMerveille :", e);
+        }
+    }
+
+    // === Création du dropdown et listener Ajax ===
+    function ajouterDropdownMerveille() {
+        let capacite = MM.checkAndPublishRawModel("Town", {id: Game.townId}).getAvailableTradeCapacity();
+        console.log("Capacité commerciale : " + capacite);
+
+        try {
+            if (capacite > 0) {
+                if (!document.getElementById("wonder_distribution")) {
+                    let select = $('<select id="wonder_distribution"></select>');
+
+                    let options = [
+                        "Équilibré",
+                        "Bois uniquement",
+                        "Pierre uniquement",
+                        "Argent uniquement",
+                        "Sans bois",
+                        "Sans pierre",
+                        "Sans argent"
+                    ];
+                    options.forEach((texte, index) => {
+                        select.append($('<option></option>').val(index).text(texte));
+                    });
+
+                    let sauvegarde = localStorage.getItem("wonder_distribution_mode");
+                    if (sauvegarde !== null) {
+                        select.val(sauvegarde);
+                    }
+
+                    $(".wonder_res_container .send_resources_btn").after(select);
+
+                    $('#wonder_distribution').css({
+                        "position": "relative",
+                        "top": "5px",
+                        "display": "inline-block",
+                        "margin-left": "10px",
+                        "padding": "2px",
+                        "font-size": "12px"
+                    });
+
+                    $('#wonder_distribution').on("change", function() {
+                        localStorage.setItem("wonder_distribution_mode", this.value);
+                        mettreAJourRepartitionMerveille();
+                    });
+                }
+
+                mettreAJourRepartitionMerveille();
+            }
+        } catch (e) {
+            console.error("Erreur lors de la création du dropdown Merveille : ", e);
+        }
+    }
+
+    // Listener Ajax — se déclenche quand la fenêtre des Merveilles s'ouvre
+    $(document).ajaxComplete(function(event, xhr, settings) {
+        if (settings.url && settings.url.includes("game/wonders")) {
+            setTimeout(ajouterDropdownMerveille, 100);
+        }
+    });
+
+    // Cas où la fenêtre est déjà ouverte au chargement
+    setTimeout(ajouterDropdownMerveille, 400);
+
+})();
