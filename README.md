@@ -1,1 +1,1 @@
-Juste une traduction française du script allemande WW TRADE, rien d'autre de modifié
+Juste une traduction française du script allemand WW TRADE, rien d'autre de modifié
